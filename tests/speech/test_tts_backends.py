@@ -1004,3 +1004,68 @@ def test_elevenlabs_missing_key_raises(monkeypatch):
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="ELEVENLABS_API_KEY"):
         ElevenLabsTTSBackend().synthesize("Hello")
+
+
+@pytest.mark.parametrize(
+    ("text", "lang", "voices", "rate"),
+    [
+        (
+            "Good morning. Two things need you today.",
+            "b",
+            "bm_george,bm_george,bm_george,bm_lewis,bm_lewis",
+            22560,
+        ),
+        (
+            "Buenos días. Hoy tienes dos cosas que hacer en la página.",
+            "e",
+            "em_alex,em_alex,em_alex,em_santa,em_santa",
+            22080,
+        ),
+    ],
+)
+def test_kokoro_marcus_follows_the_language(monkeypatch, text, lang, voices, rate):
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+    import io
+
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+
+    calls = []
+
+    def pipeline(text, voice, speed):
+        calls.append((text, voice, speed))
+        yield "", "", np.zeros(2400, dtype="float32")
+
+    backend = KokoroTTSBackend()
+    langs = []
+    monkeypatch.setattr(
+        backend, "_ensure_pipeline", lambda code: langs.append(code) or pipeline
+    )
+    result = backend.synthesize(text, voice_id="marcus", speed=1.0)
+
+    assert langs == [lang]
+    said, used, speed = calls[0]
+    assert used == voices
+    assert speed == pytest.approx(0.86)
+    assert said.count("\n") == (1 if lang == "e" else 0)
+    assert result.sample_rate == rate
+    assert sf.read(io.BytesIO(result.audio))[1] == rate
+
+
+def test_kokoro_plain_voice_is_unchanged(monkeypatch):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("soundfile")
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+
+    calls = []
+
+    def pipeline(text, voice, speed):
+        calls.append((text, voice, speed))
+        yield "", "", np.zeros(2400, dtype="float32")
+
+    backend = KokoroTTSBackend()
+    monkeypatch.setattr(backend, "_ensure_pipeline", lambda code: pipeline)
+    result = backend.synthesize("Hola. Que tal.", voice_id="ef_dora", speed=1.1)
+
+    assert calls == [("Hola. Que tal.", "ef_dora", 1.1)]
+    assert result.sample_rate == 24000

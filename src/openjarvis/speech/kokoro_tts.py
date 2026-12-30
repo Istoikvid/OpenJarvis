@@ -16,11 +16,12 @@ from __future__ import annotations
 import builtins
 import io
 import logging
+import re
 import sys
 import threading
 import types
 from collections import OrderedDict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, NamedTuple
 
 from openjarvis.core.registry import TTSRegistry
 from openjarvis.speech.tts import TTSBackend, TTSResult
@@ -48,6 +49,35 @@ _DEFAULT_VOICE_ID = "af_heart"
 # warning to stdout when it is omitted, which lands mid-conversation in voice mode.
 _KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
 _IMPORT_LOCK = threading.RLock()
+
+
+class _Blend(NamedTuple):
+    """A named mix of stock voices. Kokoro averages comma-joined voice IDs, so
+    repeating an ID gives it more weight."""
+
+    voices: str
+    speed: float
+    pitch: float
+
+
+# A named voice speaks each text in its own language: "marcus" reads English,
+# and Spanish text switches to the matching Spanish blend.
+_BLENDS: Dict[str, Dict[str, _Blend]] = {
+    "marcus": {
+        "en": _Blend(",".join(["bm_george"] * 3 + ["bm_lewis"] * 2), 0.86, 0.94),
+        "es": _Blend(",".join(["em_alex"] * 3 + ["em_santa"] * 2), 0.86, 0.92),
+    },
+}
+_ES_WORDS = re.compile(
+    r"\b(el|la|los|las|que|de|y|en|por|para|con|una|es|está|como|pero|hoy|del)\b"
+)
+_EN_WORDS = re.compile(r"\b(the|and|of|to|is|for|with|you|this|that|it)\b")
+
+
+def _is_spanish(text: str) -> bool:
+    low = text.lower()
+    es = len(_ES_WORDS.findall(low)) + (3 if re.search("[ñ¿¡]", low) else 0)
+    return es >= 2 and es > len(_EN_WORDS.findall(low))
 
 
 def _import_kokoro() -> Any:
@@ -282,11 +312,24 @@ class KokoroTTSBackend(TTSBackend):
         import numpy as np
         import soundfile as sf
 
-        lang_code = self._lang_for_voice(voice_id)
+        voices, sample_rate = voice_id, 24000
+        blends = _BLENDS.get(voice_id)
+        if blends:
+            blend = blends["es" if _is_spanish(text) else "en"]
+            voices = blend.voices
+            speed *= blend.speed
+            if output_format.lower() == "wav":
+                # A lower rate in the WAV header plays the same samples deeper.
+                sample_rate = round(24000 * blend.pitch)
+            if voices.startswith("e"):
+                # Kokoro cuts long Spanish text short unless it has line breaks.
+                text = re.sub(r"(?<=[.!?…])\s+", "\n", text)
+
+        lang_code = self._lang_for_voice(voices)
         with self._pipeline_lock:
             pipeline = self._ensure_pipeline(lang_code)
             samples = []
-            for _, _, audio in pipeline(text, voice=voice_id, speed=speed):
+            for _, _, audio in pipeline(text, voice=voices, speed=speed):
                 samples.append(audio)
 
         if not samples:
@@ -299,15 +342,15 @@ class KokoroTTSBackend(TTSBackend):
 
         combined = np.concatenate(samples)
         buf = io.BytesIO()
-        sf.write(buf, combined, 24000, format=output_format.upper())
+        sf.write(buf, combined, sample_rate, format=output_format.upper())
         buf.seek(0)
 
         return TTSResult(
             audio=buf.read(),
             format=output_format,
             voice_id=voice_id,
-            sample_rate=24000,
-            duration_seconds=len(combined) / 24000,
+            sample_rate=sample_rate,
+            duration_seconds=len(combined) / sample_rate,
             metadata={"backend": "kokoro", "lang_code": lang_code},
         )
 
@@ -317,6 +360,8 @@ class KokoroTTSBackend(TTSBackend):
         # ask for and avoids voice IDs that have changed across Kokoro
         # releases.
         return [
+            # Named blends (English, and Spanish when the text is Spanish)
+            *_BLENDS,
             # American English
             "af_heart",
             "af_bella",
